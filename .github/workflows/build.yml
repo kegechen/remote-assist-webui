@@ -60,7 +60,7 @@ jobs:
       GOARCH: ${{ matrix.goarch }}
     steps:
       - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: kegechen/remote-assist-tool
           # sha 优先：tag 会移动，sha 不会
@@ -131,7 +131,7 @@ jobs:
       CGO_ENABLED: 0
     steps:
       - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: kegechen/remote-assist-tool
           ref: ${{ github.event.client_payload.sha || github.event.client_payload.tag || inputs.sha || inputs.tag }}
