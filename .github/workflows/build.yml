@@ -1,0 +1,228 @@
+name: Build and Upload WebUI Release Assets
+
+# 源码在主仓 kegechen/remote-assist-tool，本仓库只负责编译、发布 WebUI 桌面控制台与
+# 纯浏览器 WASM 静态站点产物。
+#
+# 触发方式（主仓发 tag → 本仓同步构建）：
+#   1. repository_dispatch（主仓 release 工作流在 checksums 之后派发一次）：
+#      event_type=build-webui，client_payload 里带 tag 与 sha；
+#   2. workflow_dispatch：手动补发/重跑，输入 tag（sha 可留空，按 tag 解析）。
+#
+# 构建前按 sha（优先）或 tag 检出主仓源码，因此产物与主仓同一提交的源码一致。
+# 不引 upload-artifact/download-artifact：与主仓 release.yml 同样的取舍——runner 自带的
+# gh 足够用，少两个需要钉 SHA、跟版本的可变依赖。
+
+on:
+  repository_dispatch:
+    types: [build-webui]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建的主仓源码 tag，如 v2.1.0'
+        required: true
+      sha:
+        description: '可选：主仓提交 SHA，优先于 tag（防止 tag 移动）'
+        required: false
+        default: ''
+
+# 最小权限：顶层只给只读，仅在需要上传/修改 Release 资产的 job 上声明 contents: write。
+permissions:
+  contents: read
+
+# 同一个 tag 同时触发 repository_dispatch 与 workflow_dispatch 时串行排队，
+# 避免资产与 SHA256SUMS 并发覆盖。
+concurrency:
+  group: build-webui-${{ github.event.client_payload.tag || inputs.tag }}
+  cancel-in-progress: false
+
+# action 一律钉 commit SHA，不用 v4/v5 这类可变标签：可变标签被上游重指时，
+# 本工作流会静默执行另一份代码，而需要写 Release 的 job 持有 contents: write。
+env:
+  SOURCE_REPO: kegechen/remote-assist-tool
+  MODULE_PATH: github.com/remote-assist/tool
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goos: [windows, linux, darwin]
+        goarch: [amd64, arm64]
+        exclude:
+          - goos: windows
+            goarch: arm64
+    env:
+      CGO_ENABLED: 0
+      # 矩阵变量不会自动成为环境变量，go build 的交叉编译要靠它们
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: kegechen/remote-assist-tool
+          # sha 优先：tag 会移动，sha 不会
+          ref: ${{ github.event.client_payload.sha || github.event.client_payload.tag || inputs.sha || inputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.24'
+
+      - name: Build webui
+        env:
+          # tag 是发布者可写的字符串，只经 env 传入，不内插进 run 脚本：
+          # ${{ }} 是落盘前的纯文本替换，直接内插会被 shell 当命令执行。
+          RELEASE_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $tag" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          ext=""
+          if [ "$GOOS" = "windows" ]; then
+            ext=".exe"
+          fi
+          suf="${GOOS}-${GOARCH}${ext}"
+          ldflags="-s -w -X ${MODULE_PATH}/internal/version.Version=${tag}"
+          # 不加 -trimpath，保留 .go.buildinfo 中的版本元数据，供 WebUI 读取自身与本地候选版本。
+          go build \
+            -gcflags="all=-l" \
+            -ldflags "$ldflags" \
+            -o "dist/remote-assist-webui-${suf}" ./cmd/gui
+        shell: bash
+
+      - name: Upload webui asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $tag" >&2
+            exit 1
+          fi
+          # 5 条矩阵腿与 build-web 并发、release 只该建一次。并发 create 的 422 属于预期竞态
+          # （先到者已建好，直接上传即可），只放行这一种错误；其余失败照常让这条腿红。
+          if ! err="$(gh release create "$tag" --title "$tag" \
+            --notes "WebUI binaries and browser WASM static site built from ${SOURCE_REPO} at ${tag}" 2>&1)"; then
+            case "$err" in
+              *already_exists*|*"already exists"*) ;;
+              *) printf '%s\n' "$err" >&2; exit 1 ;;
+            esac
+          fi
+          gh release upload "$tag" dist/* --clobber
+        shell: bash
+
+  # 纯浏览器 WASM + 静态站点包：导出不含私有节点配置的脱敏站点目录，支持直接部署到
+  # Cloudflare Pages / Nginx / 任意静态托管，或单独取 remote_help.wasm 嵌入已有网页。
+  build-web:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: kegechen/remote-assist-tool
+          ref: ${{ github.event.client_payload.sha || github.event.client_payload.tag || inputs.sha || inputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.24'
+
+      - name: Build WASM and export static site
+        env:
+          RELEASE_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $tag" >&2
+            exit 1
+          fi
+          mkdir -p bin dist
+          ldflags="-s -w -X ${MODULE_PATH}/internal/version.Version=${tag}"
+          GOOS=js GOARCH=wasm go build -trimpath -ldflags "$ldflags" -o bin/remote_help.wasm ./cmd/webwasm
+          # 不传任何 -default-relay / -directory-url / -nodes 参数，确保导出的 web_config.json 为空对象 {}（完全脱敏）
+          rm -rf dist-web
+          go run ./cmd/webexport -out dist-web -wasm bin/remote_help.wasm
+          # 脱敏自检：公开静态包内 web_config.json 必须为空对象
+          if [ "$(tr -d '[:space:]' < dist-web/web_config.json)" != "{}" ]; then
+            echo "脱敏校验失败：dist-web/web_config.json 非空对象" >&2
+            cat dist-web/web_config.json >&2
+            exit 1
+          fi
+          cp bin/remote_help.wasm dist/remote_help.wasm
+          tar -czf dist/remote-assist-webui-web.tar.gz -C dist-web .
+          (cd dist-web && zip -qr ../dist/remote-assist-webui-web.zip .)
+        shell: bash
+
+      - name: Upload WASM and static site assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $tag" >&2
+            exit 1
+          fi
+          if ! err="$(gh release create "$tag" --title "$tag" \
+            --notes "WebUI binaries and browser WASM static site built from ${SOURCE_REPO} at ${tag}" 2>&1)"; then
+            case "$err" in
+              *already_exists*|*"already exists"*) ;;
+              *) printf '%s\n' "$err" >&2; exit 1 ;;
+            esac
+          fi
+          gh release upload "$tag" dist/* --clobber
+        shell: bash
+
+  # SHA256SUMS 单独成 job：等 5 条原生矩阵腿与 build-web 全部传完再统一取回、算完整清单。
+  checksums:
+    needs: [build, build-web]
+    if: ${{ !cancelled() && !failure() }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate and upload SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "非法的 RELEASE_TAG: $tag" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          gh release download "$tag" --dir dist --pattern 'remote-assist-webui-*' --pattern 'remote_help.wasm'
+          cd dist
+          # 校验两个维度：
+          #  1) 本地下载资产数 == 8（5 个原生平台二进制 + .tar.gz + .zip + remote_help.wasm，已排除 windows/arm64）；
+          #  2) Release 上除 SHA256SUMS 外的资产总数 == 本地下载数，防止新增产物静默漏出校验清单。
+          n=$(find . -maxdepth 1 \( -name 'remote-assist-webui-*' -o -name 'remote_help.wasm' \) -type f | wc -l)
+          total=$(gh release view "$tag" --json assets --jq '[.assets[].name | select(. != "SHA256SUMS")] | length')
+          if [ "$n" -ne 8 ] || [ "$total" -ne "$n" ]; then
+            echo "预期 8 个产物且与 Release 资产一致，实际下载 $n 个、Release 非校验和资产 $total 个；检查 --pattern 是否遗漏产物" >&2
+            exit 1
+          fi
+          sha256sum remote-assist-webui-* remote_help.wasm > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$tag" SHA256SUMS --clobber
+        shell: bash

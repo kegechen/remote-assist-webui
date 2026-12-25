@@ -1,0 +1,7 @@
+# 本仓库只放构建工作流，不产生本地产物
+bin/
+dist/
+dist-web/
+*.exe
+*.wasm
+*.test

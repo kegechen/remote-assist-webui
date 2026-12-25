@@ -1,0 +1,4 @@
+# workflow 的内联 bash 脚本不该带 \r（与主仓一致）
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf

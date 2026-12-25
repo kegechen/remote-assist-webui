@@ -1,0 +1,54 @@
+name: Sync Releases to gh-proxy
+
+# 把本仓库的 release 列表推送给加速代理，下载列表页直接读这份数据，
+# 避免每次访问都调 GitHub API 触发匿名限额。
+
+on:
+  release:
+    types: [published, unpublished, edited, deleted, prereleased, released]
+  workflow_run:
+    workflows: ["Build and Upload WebUI Release Assets"]
+    types: [completed]
+  schedule:
+    - cron: "29 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-releases
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Push release list to gh-proxy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SYNC_SECRET: ${{ secrets.GH_PROXY_SYNC_SECRET }}
+          SYNC_URL: https://gh.ifly.qzz.io/_sync/releases
+        run: |
+          set -euo pipefail
+          if [ -z "$SYNC_SECRET" ]; then
+            echo "未配置 GH_PROXY_SYNC_SECRET, 跳过同步"
+            exit 0
+          fi
+          gh api "repos/${REPOSITORY}/releases?per_page=30" > releases.json
+          jq --arg owner "${REPOSITORY%%/*}" --arg repo "${REPOSITORY##*/}" '{
+            owner: $owner,
+            repo: $repo,
+            releases: map(select(.draft | not) | {
+              id, tag_name, name, published_at, prerelease, draft,
+              assets: [.assets[] | {name, size, download_count}]
+            })
+          }' releases.json > payload.json
+          curl -fsS --retry 3 -X POST \
+            -H "Authorization: Bearer ${SYNC_SECRET}" \
+            -H "Content-Type: application/json" \
+            --data @payload.json \
+            "$SYNC_URL"
+        shell: bash

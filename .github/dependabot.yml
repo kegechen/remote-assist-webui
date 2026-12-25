@@ -1,0 +1,10 @@
+version: 2
+
+# 工作流里的 action 全部钉死在 commit SHA 上，由 dependabot 每月检查补丁更新。
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
